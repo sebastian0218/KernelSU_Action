@@ -9,7 +9,7 @@ on:
       config:
         description: "Config file to build (path, relative to the repo root)"
         required: false
-        default: "config.env"
+        default: "config/xuanyuan-6.6.env"
         type: string
       ksu_variant:
         description: "KernelSU variant"
