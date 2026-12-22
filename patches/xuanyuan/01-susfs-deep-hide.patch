@@ -1,0 +1,87 @@
+diff --git a/fs/stat.c b/fs/stat.c
+index 1df35c0..6e30759 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -40,6 +40,42 @@ extern int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
+ extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
+ extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++/* susfs deep hide (馬駿逸 & Claude):
++ * For normal app processes (uid >= 10000, not ksu domain), while
++ * hide_sus_mnts_for_non_su_procs is enabled, report the metadata of the
++ * stock layer underneath any overlay that ksu mounted at boot (mnt_id >=
++ * DEFAULT_KSU_MNT_ID). File contents are untouched; only stat/statfs look stock.
++ */
++#include <linux/magic.h>
++extern struct static_key_false susfs_is_hide_sus_mnts_for_non_su_procs_enabled;
++extern bool susfs_is_current_ksu_domain(void);
++extern void ovl_path_lowerdata(struct dentry *dentry, struct path *path);
++bool susfs_deep_hide_current(void);
++
++bool susfs_deep_hide_current(void)
++{
++	return static_branch_unlikely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) &&
++	       susfs_is_current_app_uid() &&
++	       !susfs_is_current_ksu_domain();
++}
++
++static bool susfs_deep_hide_lower_path(const struct path *path, struct path *lower)
++{
++	struct inode *inode = d_backing_inode(path->dentry);
++
++	if (!inode || inode->i_sb->s_magic != OVERLAYFS_SUPER_MAGIC)
++		return false;
++	if (real_mount(path->mnt)->mnt_id < DEFAULT_KSU_MNT_ID)
++		return false;
++	if (!susfs_deep_hide_current())
++		return false;
++	lower->dentry = NULL;
++	lower->mnt = NULL;
++	ovl_path_lowerdata(path->dentry, lower);
++	return lower->dentry && lower->mnt;
++}
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+ /**
+  * generic_fillattr - Fill in the basic attributes from the inode struct
+@@ -122,6 +158,18 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+ {
+ 	struct mnt_idmap *idmap;
+ 	struct inode *inode = d_backing_inode(path->dentry);
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++	struct path susfs_lower;
++
++	if (unlikely(susfs_deep_hide_lower_path(path, &susfs_lower))) {
++		int susfs_err;
++
++		path_get(&susfs_lower);
++		susfs_err = vfs_getattr_nosec(&susfs_lower, stat, request_mask, query_flags);
++		path_put(&susfs_lower);
++		return susfs_err;
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+ 	memset(stat, 0, sizeof(*stat));
+ 	stat->result_mask |= STATX_BASIC_STATS;
+diff --git a/fs/statfs.c b/fs/statfs.c
+index 05d7dfa..72735eb 100644
+--- a/fs/statfs.c
++++ b/fs/statfs.c
+@@ -21,6 +21,7 @@ extern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);
++extern bool susfs_deep_hide_current(void);
+ #endif //#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+ static int flags_by_mnt(int mnt_flags)
+@@ -148,7 +149,7 @@ int vfs_statfs(const struct path *path, struct kstatfs *buf)
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (likely(susfs_is_current_proc_umounted())) {
++	if (likely(susfs_is_current_proc_umounted()) || susfs_deep_hide_current()) {
+ 		struct vfsmount *no_sus_vfsmnt = NULL;
+ 		no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path->mnt);
+ 		if (path->mnt == no_sus_vfsmnt) {
