@@ -1,0 +1,70 @@
+diff -ru a/fs/susfs.c b/fs/susfs.c
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -27,6 +27,12 @@
+ #include <linux/string.h>
+ #include <linux/hash.h>
+ #include <linux/susfs.h>
++#include <linux/moduleparam.h>
++
++/* Stock view uid list (馬駿逸 & Claude), see susfs_is_current_stock_view_uid() */
++unsigned int susfs_stock_view_uids[SUSFS_STOCK_VIEW_MAX_UIDS];
++unsigned int susfs_stock_view_uids_cnt;
++module_param_array_named(stock_view_uids, susfs_stock_view_uids, uint, &susfs_stock_view_uids_cnt, 0600);
+ #include "fuse/fuse_i.h"
+ #include "mount.h"
+ 
+diff -ru a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -115,8 +115,37 @@
+ 	return ((current_uid().val % 100000) >= 10000);
+ }
+ 
++/*
++ * Stock view (馬駿逸 & Claude): app uids listed in
++ * /sys/module/susfs/parameters/stock_view_uids get the same "stock /system" view that
++ * SUSFS gives to processes marked umounted (mount lookups skip KSU mounts, statfs, fdinfo,
++ * sus_path, sus_map and open_redirect), without being marked umounted by KernelSU.
++ */
++#define SUSFS_STOCK_VIEW_MAX_UIDS 32
++extern unsigned int susfs_stock_view_uids[SUSFS_STOCK_VIEW_MAX_UIDS];
++extern unsigned int susfs_stock_view_uids_cnt;
++
++static inline bool susfs_is_current_stock_view_uid(void) {
++	unsigned int cnt = READ_ONCE(susfs_stock_view_uids_cnt);
++	unsigned int appid, i;
++
++	if (likely(cnt == 0))
++		return false;
++	appid = current_uid().val % 100000;
++	if (appid < 10000)
++		return false;
++	if (cnt > SUSFS_STOCK_VIEW_MAX_UIDS)
++		cnt = SUSFS_STOCK_VIEW_MAX_UIDS;
++	for (i = 0; i < cnt; i++) {
++		if (READ_ONCE(susfs_stock_view_uids[i]) == appid)
++			return true;
++	}
++	return false;
++}
++
+ static inline bool susfs_is_current_proc_umounted(void) {
+-	return (likely(test_thread_flag(TIF_PROC_UMOUNTED)));
++	return (likely(test_thread_flag(TIF_PROC_UMOUNTED)) ||
++			susfs_is_current_stock_view_uid());
+ }
+ 
+ static inline void susfs_set_current_proc_umounted(void) {
+@@ -140,8 +169,9 @@
+ }
+ 
+ static inline bool susfs_is_current_proc_umounted_app(void) {
+-	return (likely(test_thread_flag(TIF_PROC_UMOUNTED)) &&
+-			current_uid().val >= 10000);
++	return ((likely(test_thread_flag(TIF_PROC_UMOUNTED)) &&
++			current_uid().val >= 10000) ||
++			susfs_is_current_stock_view_uid());
+ }
+ 
+ static inline bool susfs_is_current_proc_no_su(void) {
