@@ -55,3 +55,25 @@
              // We can overwrite in-place if the padding is enabled
              if (has_padding) {
                  LOGI("In-place spoofing dex2oat-cmdline (padding detected)");
+@@ -231,12 +259,14 @@
+         return;
+     }
+ 
+-    // Register hook for the standard KeyValueStore getter
++    // Hook both entry points independently. On Android 16 dex2oat can still import
++    // GetKeyValueStore (used elsewhere), so committing it succeeds, but the header that is
++    // written to the oat file never goes through it: OatWriter::WriteHeader only calls
++    // ComputeChecksum right before writing the header. Treating the first hook as a
++    // success left the cmdline unspoofed. Spoofing is idempotent, so both may fire.
+     PLT_HOOK_REGISTER(dev, inode, _ZNK3art9OatHeader16GetKeyValueStoreEv);
+-
+-    // If the standard store hook fails (e.g., on Android 16+), try the Checksum hook
+-    if (!lsplt::CommitHook()) {
+-        PLT_HOOK_REGISTER(dev, inode, _ZNK3art9OatHeader15ComputeChecksumEPj);
+-        lsplt::CommitHook();
+-    }
++    const bool store_hooked = lsplt::CommitHook();
++    PLT_HOOK_REGISTER(dev, inode, _ZNK3art9OatHeader15ComputeChecksumEPj);
++    const bool checksum_hooked = lsplt::CommitHook();
++    LOGI("oat hooks: GetKeyValueStore=%d ComputeChecksum=%d", store_hooked, checksum_hooked);
+ }
