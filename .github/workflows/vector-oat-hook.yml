@@ -1,0 +1,80 @@
+name: Build Vector oat_hook fix
+
+# 只編譯 Vector 的 liboat_hook64.so（馬駿逸 & Claude）
+# 修正：Android 16 把 dex2oat-cmdline 截到 2048 字，Vector 的清除條件看不到
+# --inline-max-code-units=0，導致 /proc/self/fd/N 留在每個 App 的編譯紀錄裡。
+
+on:
+  workflow_dispatch:
+    inputs:
+      vector_ref:
+        description: "Vector commit（要跟手機上的 Vector 版本一致）"
+        required: false
+        default: "6f6b976e3315c158d501f743c3c609e80cae7ec8"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (patch)
+        uses: actions/checkout@v4
+
+      - name: Fetch Vector source
+        run: |
+          git init -q vector
+          cd vector
+          git remote add origin https://github.com/JingMatrix/Vector.git
+          git fetch -q --depth 1 origin "${{ inputs.vector_ref }}"
+          git checkout -q FETCH_HEAD
+          LSPLT=$(git ls-tree HEAD external/lsplt | awk '{print $3}')
+          echo "lsplt commit: $LSPLT"
+          rm -rf external/lsplt
+          git init -q external/lsplt
+          git -C external/lsplt remote add origin https://github.com/JingMatrix/LSPlt.git
+          git -C external/lsplt fetch -q --depth 1 origin "$LSPLT"
+          git -C external/lsplt checkout -q FETCH_HEAD
+
+      - name: Apply patch
+        run: |
+          cd vector
+          P=$(find .. -path ../vector -prune -o -name vector-oat-hook-cmdline.patch -print | head -n 1)
+          echo "patch: $P"
+          patch -p1 --no-backup-if-mismatch < "$P"
+          grep -n "kWrapperPathPrefix" dex2oat/src/main/cpp/oat_hook.cpp
+
+      - name: Set up NDK
+        run: |
+          NDK_VER=30.0.16248370
+          SDK=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          if yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VER" > /dev/null 2>&1 \
+             && [ -d "$SDK/ndk/$NDK_VER" ]; then
+            echo "NDK=$SDK/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          else
+            echo "::warning::NDK $NDK_VER not available, using $ANDROID_NDK_LATEST_HOME"
+            echo "NDK=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build liboat_hook64.so
+        run: |
+          echo "NDK: $NDK"
+          cmake -S vector/dex2oat/src/main/cpp -B build -G "Unix Makefiles" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-27 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVECTOR_ROOT="$PWD/vector" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+          cmake --build build --target oat_hook -j"$(nproc)"
+          mkdir -p out
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all \
+            -o out/liboat_hook64.so build/liboat_hook.so
+          file out/liboat_hook64.so
+          sha256sum out/liboat_hook64.so | tee out/SHA256.txt
+          echo "vector_ref=${{ inputs.vector_ref }}" >> out/SHA256.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: liboat_hook64-fix
+          path: out/
