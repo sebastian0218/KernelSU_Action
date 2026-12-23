@@ -1,0 +1,85 @@
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -23,6 +23,7 @@
+ #include <linux/security.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
++#include <linux/unicode.h>
+ 
+ static bool __read_mostly allow_sys_admin_access;
+ module_param(allow_sys_admin_access, bool, 0644);
+@@ -591,6 +592,58 @@
+ 	return err;
+ }
+ 
++/*
++ * Disguised name check (馬駿逸 & Claude)
++ *
++ * The lower filesystem of /sdcard (f2fs with casefolding) compares names with the
++ * kernel UTF-8 casefold, which ignores default-ignorable code points such as
++ * U+200B. MediaProvider restricts Android/data and Android/obb by plain string
++ * comparison, so a name like "Andr<U+200B>oid" or "da<U+200B>ta" escapes the check
++ * while the lower filesystem still resolves it to the real directory, exposing
++ * the list of installed apps. Refuse non-ASCII names that casefold to one of the
++ * protected names, using the same casefold the lower filesystem uses.
++ */
++static struct unicode_map *fuse_disguise_um;
++static const char * const fuse_protected_names[] = { "android", "data", "obb" };
++
++static bool fuse_name_is_disguised(const struct qstr *name)
++{
++	struct unicode_map *um, *old;
++	unsigned char buf[16];
++	int len, i;
++
++	for (i = 0; i < name->len; i++)
++		if (name->name[i] & 0x80)
++			break;
++	if (i == name->len)
++		return false;	/* plain ASCII: MediaProvider handles it */
++
++	um = READ_ONCE(fuse_disguise_um);
++	if (!um) {
++		um = utf8_load(UNICODE_AGE(12, 1, 0));
++		if (IS_ERR_OR_NULL(um))
++			return false;
++		old = cmpxchg(&fuse_disguise_um, NULL, um);
++		if (old) {
++			utf8_unload(um);
++			um = old;
++		}
++	}
++
++	len = utf8_casefold(um, name, buf, sizeof(buf));
++	if (len <= 0)
++		return false;	/* invalid UTF-8 or longer than any protected name */
++	for (i = 0; i < ARRAY_SIZE(fuse_protected_names); i++) {
++		if (len == strlen(fuse_protected_names[i]) &&
++		    !memcmp(buf, fuse_protected_names[i], len)) {
++			pr_info_ratelimited("fuse: refused disguised name for '%s' (uid %u, comm %s)\n",
++					    fuse_protected_names[i], current_uid().val, current->comm);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 				  unsigned int flags)
+ {
+@@ -600,10 +653,14 @@
+ 	struct dentry *newent;
+ 	bool outarg_valid = true;
+ 	bool locked;
+-
+ #ifdef CONFIG_FUSE_BPF
+ 	struct fuse_err_ret fer;
++#endif
+ 
++	if (fuse_name_is_disguised(&entry->d_name))
++		return ERR_PTR(-ENOENT);
++
++#ifdef CONFIG_FUSE_BPF
+ 	fer = fuse_bpf_backing(dir, struct fuse_lookup_io,
+ 			       fuse_lookup_initialize, fuse_lookup_backing,
+ 			       fuse_lookup_finalize,
