@@ -11,7 +11,7 @@
  std::string g_binary_path = getenv("DEX2OAT_CMD");  // The original binary path
  }  // namespace
  
-@@ -91,6 +95,16 @@
+@@ -91,6 +95,55 @@
                         [&key](const auto& pair) { return pair.first.compare(key) == 0; });
  }
  
@@ -25,10 +25,49 @@
 +    return 0;
 +}
 +
++/**
++ * Locates the key-value store of an OatHeader without relying on the struct layout in oat.h.
++ * ART is updated through mainline, and newer OatHeader versions add fields before
++ * key_value_store_size_ (e.g. oat version 281 stores it at offset 72, not 68), so the compiled-in
++ * layout reads a wrong field (often 0). The store starts right after its 32-bit size, holds
++ * NUL-terminated key/value strings sorted by key, and ends with a NUL; the first key is always
++ * one of ART's known keys.
++ */
++uint8_t* FindKeyValueStore(void* header) {
++    static constexpr std::string_view kKnownKeys[] = {
++        "apex-versions",      "assume-value-sdk-int", "bootclasspath",
++        "bootclasspath-checksums", "classpath",       "compilation-reason",
++        "compiler-filter",    "concurrent-copying",   "debuggable",
++        "dex2oat-cmdline",    "enable-profile-code",  "native-debuggable",
++        "requires-image",
++    };
++    auto* base = reinterpret_cast<uint8_t*>(header);
++    for (size_t off = 48; off <= 256; off += sizeof(uint32_t)) {
++        uint32_t size;
++        std::memcpy(&size, base + off, sizeof(size));
++        if (size < 16 || size > (1u << 20)) continue;
++        const char* store = reinterpret_cast<const char*>(base + off + sizeof(uint32_t));
++        if (store[size - 1] != '\0') continue;
++        const void* nul = std::memchr(store, '\0', std::min<size_t>(size, 64));
++        if (!nul) continue;
++        std::string_view first_key(store, static_cast<const char*>(nul) - store);
++        if (std::find(std::begin(kKnownKeys), std::end(kKnownKeys), first_key) ==
++            std::end(kKnownKeys))
++            continue;
++        if (off + sizeof(uint32_t) != 72) {
++            LOGI("OatHeader key-value store found at offset %zu (size %u)",
++                 off + sizeof(uint32_t), size);
++        }
++        return reinterpret_cast<uint8_t*>(base + off + sizeof(uint32_t));
++    }
++    LOGE("OatHeader key-value store not found");
++    return nullptr;
++}
++
  /**
   * Parses the OAT KeyValueStore and spoofs the "dex2oat-cmdline" entry.
   *
-@@ -127,11 +141,25 @@
+@@ -127,11 +180,25 @@
              value_end + 1 < store_end && *(value_end + 1) == '\0' && IsNonDeterministic(key);
  
          if (key == art::OatHeader::kDex2OatCmdLineKey &&
@@ -55,7 +94,17 @@
              // We can overwrite in-place if the padding is enabled
              if (has_padding) {
                  LOGI("In-place spoofing dex2oat-cmdline (padding detected)");
-@@ -231,12 +259,14 @@
+@@ -186,8 +253,7 @@
+ 
+ // For Android version 16+ : Intercept during checksum calculation
+ DCL_HOOK_FUNC(void, _ZNK3art9OatHeader15ComputeChecksumEPj, void* header, uint32_t* checksum) {
+-    auto* oat_header = reinterpret_cast<art::OatHeader*>(header);
+-    uint8_t* const store = const_cast<uint8_t*>(oat_header->getKeyValueStore());
++    uint8_t* const store = FindKeyValueStore(header);
+ 
+     SpoofKeyValueStore(store);
+ 
+@@ -231,12 +297,14 @@
          return;
      }
  
