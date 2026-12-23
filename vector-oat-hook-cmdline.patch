@@ -1,0 +1,57 @@
+--- a/dex2oat/src/main/cpp/oat_hook.cpp
++++ b/dex2oat/src/main/cpp/oat_hook.cpp
+@@ -21,6 +21,10 @@
+ 
+ namespace {
+ const std::string_view kParamToRemove = "--inline-max-code-units=0";
++// The wrapper runs dex2oat through the linker, so the recorded command line starts with the fd
++// path of the stock binary. On Android 16 the command line is truncated to its length limit
++// (2048), which usually cuts off kParamToRemove at the end, so the fd path is the reliable marker.
++const std::string_view kWrapperPathPrefix = "/proc/self/fd/";
+ std::string g_binary_path = getenv("DEX2OAT_CMD");  // The original binary path
+ }  // namespace
+ 
+@@ -91,6 +95,16 @@
+                        [&key](const auto& pair) { return pair.first.compare(key) == 0; });
+ }
+ 
++// Fixed capacity of a non-deterministic field: ART always reserves exactly this many bytes for
++// the value (value + zero padding), followed by a terminating zero, whether or not the value was
++// truncated. Returns 0 for ordinary fields.
++size_t NonDeterministicCapacity(const std::string_view& key) {
++    for (const auto& [field, length] : art::OatHeader::kNonDeterministicFieldsAndLengths) {
++        if (field == key) return length;
++    }
++    return 0;
++}
++
+ /**
+  * Parses the OAT KeyValueStore and spoofs the "dex2oat-cmdline" entry.
+  *
+@@ -127,11 +141,25 @@
+             value_end + 1 < store_end && *(value_end + 1) == '\0' && IsNonDeterministic(key);
+ 
+         if (key == art::OatHeader::kDex2OatCmdLineKey &&
+-            value.find(kParamToRemove) != std::string_view::npos) {
++            (value.find(kParamToRemove) != std::string_view::npos ||
++             value.substr(0, kWrapperPathPrefix.size()) == kWrapperPathPrefix)) {
+             std::string cleaned_cmd = process_cmd(value, g_binary_path);
+             LOGI("Spoofing cmdline: Original size %zu -> New size %zu", value.length(),
+                  cleaned_cmd.length());
+ 
++            // Non-deterministic field (ART with padded fields): the slot has a fixed capacity.
++            // A value truncated to exactly the limit has no padding byte after it, so the old
++            // has_padding test misses it. Both cases keep the writes inside the slot. Overwrite in
++            // place and truncate to the capacity, exactly as ART truncates the stock command line.
++            const size_t capacity = NonDeterministicCapacity(key);
++            if (capacity > 0 && (has_padding || value.length() == capacity)) {
++                LOGI("In-place spoofing dex2oat-cmdline (fixed capacity %zu)", capacity);
++                std::memset(const_cast<char*>(value_start), 0, capacity);
++                std::memcpy(const_cast<char*>(value_start), cleaned_cmd.c_str(),
++                            std::min(cleaned_cmd.length(), capacity));
++                return true;
++            }
++
+             // We can overwrite in-place if the padding is enabled
+             if (has_padding) {
+                 LOGI("In-place spoofing dex2oat-cmdline (padding detected)");
